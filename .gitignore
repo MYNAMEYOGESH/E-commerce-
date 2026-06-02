@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+*.zip
+*.pkl
+*.sqlite
+__pycache__/
+uploads/
+*.csv
+.n8nac/
+IMG/
