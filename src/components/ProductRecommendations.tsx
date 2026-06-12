@@ -31,13 +31,10 @@ export const ProductRecommendations: React.FC<ProductRecommendationsProps> = ({ 
       
       try {
         // Route through the Express proxy — avoids CORS issues and works on any host
-        const product = await fetch(`/api/products/${productId}`).then(r => r.json());
-        const description = product?.description || product?.name || '';
-
         const response = await fetch('/api/ai/recommend', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ description }),
+          body: JSON.stringify({ productId }),
         });
         
         if (!response.ok) {

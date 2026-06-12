@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import Database from 'better-sqlite3';
@@ -24,6 +25,7 @@ dotenv.config();
 
 
 const app = express();
+app.use(compression());
 app.set('trust proxy', 1); // Trust first proxy (AI Studio infrastructure)
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
@@ -133,9 +135,41 @@ function initDb() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  // Add indexing to products search/filter fields
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_gender_category ON products(gender_category)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_price ON products(price)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_name ON products(name)');
 }
 
 initDb();
+
+// In-memory Query Cache for products list requests
+class QueryCache {
+  private cache = new Map<string, { data: any; expiry: number }>();
+  private ttl = 60 * 1000; // 1 minute cache TTL
+
+  get(key: string) {
+    const cached = this.cache.get(key);
+    if (!cached) return null;
+    if (Date.now() > cached.expiry) {
+      this.cache.delete(key);
+      return null;
+    }
+    return cached.data;
+  }
+
+  set(key: string, data: any) {
+    this.cache.set(key, { data, expiry: Date.now() + this.ttl });
+  }
+
+  clear() {
+    this.cache.clear();
+    console.log('🧹 Cache invalidated.');
+  }
+}
+const productsCache = new QueryCache();
 
 // --- GLOBAL SECURITY MIDDLEWARE ---
 
@@ -499,6 +533,7 @@ app.post('/api/admin/products', authenticate, authorize(['admin']), async (req, 
     db.prepare(
       'INSERT INTO products (name, category, gender_category, sub_category, size, age_group, description, price, stock, image_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(name, category, gender_category || 'Women', sub_category || null, size || 'Free Size', age_group || null, description, price, stock, image_url);
+    productsCache.clear();
     res.status(201).json({ message: 'Product created successfully' });
   } catch (err) {
     res.status(500).json({ error: 'Internal server error' });
@@ -512,6 +547,7 @@ app.put('/api/admin/products/:id', authenticate, authorize(['admin']), async (re
     db.prepare(
       'UPDATE products SET name=?, category=?, gender_category=?, sub_category=?, size=?, age_group=?, description=?, price=?, stock=?, image_url=? WHERE id=?'
     ).run(name, category, gender_category || 'Women', sub_category || null, size || 'Free Size', age_group || null, description, price, stock, image_url, id);
+    productsCache.clear();
     res.json({ message: 'Product updated successfully' });
   } catch (err) {
     res.status(500).json({ error: 'Internal server error' });
@@ -522,6 +558,7 @@ app.delete('/api/admin/products/:id', authenticate, authorize(['admin']), async 
   const { id } = req.params;
   try {
     db.prepare('DELETE FROM products WHERE id = ?').run(id);
+    productsCache.clear();
     res.json({ message: 'Product deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: 'Internal server error' });
@@ -532,24 +569,59 @@ app.delete('/api/admin/products/:id', authenticate, authorize(['admin']), async 
 
 app.get('/api/products', async (req, res) => {
   try {
-    const { gender, category, sub_category, size, age_group, search, min_price, max_price } = req.query as Record<string, string>;
+    const { gender, category, sub_category, size, age_group, search, min_price, max_price, occasion, full, page, limit } = req.query as Record<string, string>;
 
-    let sql  = 'SELECT * FROM products WHERE 1=1';
+    // Check query cache
+    const cacheKey = JSON.stringify(req.query);
+    const cached = productsCache.get(cacheKey);
+    if (cached) return res.json(cached);
+
+    // Payload reduction: Select specific fields, omit large description field for card views
+    const selectFields = full === 'true'
+      ? '*'
+      : 'id, name, category, gender_category, sub_category, size, age_group, price, stock, image_url, created_at';
+
+    let sqlWhere = ' WHERE 1=1';
     const params: any[] = [];
 
-    if (gender)       { sql += ' AND gender_category = ?';   params.push(gender); }
-    if (category)     { sql += ' AND category = ?';          params.push(category); }
-    if (sub_category) { sql += ' AND sub_category = ?';      params.push(sub_category); }
-    if (size)         { sql += ' AND (size = ? OR size = \'Free Size\')'; params.push(size); }
-    if (age_group)    { sql += ' AND age_group = ?';         params.push(age_group); }
-    if (search)       { sql += ' AND name LIKE ?';           params.push(`%${search}%`); }
-    if (min_price)    { sql += ' AND price >= ?';            params.push(Number(min_price)); }
-    if (max_price)    { sql += ' AND price <= ?';            params.push(Number(max_price)); }
+    if (gender)       { sqlWhere += ' AND gender_category = ?';   params.push(gender); }
+    if (category)     { sqlWhere += ' AND category = ?';          params.push(category); }
+    if (sub_category) { sqlWhere += ' AND sub_category = ?';      params.push(sub_category); }
+    if (size)         { sqlWhere += ' AND (size = ? OR size = \'Free Size\')'; params.push(size); }
+    if (age_group)    { sqlWhere += ' AND age_group = ?';         params.push(age_group); }
+    if (search)       { sqlWhere += ' AND name LIKE ?';           params.push(`%${search}%`); }
+    if (min_price)    { sqlWhere += ' AND price >= ?';            params.push(Number(min_price)); }
+    if (max_price)    { sqlWhere += ' AND price <= ?';            params.push(Number(max_price)); }
+    if (occasion)     { sqlWhere += ' AND description LIKE ?';    params.push(`%${occasion}%`); }
 
-    sql += ' ORDER BY created_at DESC';
-    const products = db.prepare(sql).all(...params);
-    res.json(products);
+    const orderSql = ' ORDER BY created_at DESC';
+
+    let responseData: any;
+
+    // Optional pagination support
+    if (page) {
+      const pNum = Math.max(1, Number(page));
+      const lNum = Math.max(1, Number(limit || 12));
+      const offset = (pNum - 1) * lNum;
+
+      const countRow = db.prepare(`SELECT COUNT(*) as count FROM products${sqlWhere}`).get(...params) as { count: number };
+      const total = countRow.count;
+      const totalPages = Math.ceil(total / lNum);
+
+      const paginatedSql = `SELECT ${selectFields} FROM products${sqlWhere}${orderSql} LIMIT ? OFFSET ?`;
+      const products = db.prepare(paginatedSql).all(...params, lNum, offset);
+
+      responseData = { products, total, page: pNum, limit: lNum, totalPages };
+    } else {
+      // Default to limiting output to 40 items if page is not explicitly requested, preventing crashes on catalog dump
+      const plainSql = `SELECT ${selectFields} FROM products${sqlWhere}${orderSql} LIMIT 40`;
+      responseData = db.prepare(plainSql).all(...params);
+    }
+
+    productsCache.set(cacheKey, responseData);
+    res.json(responseData);
   } catch (err) {
+    console.error('Failed to get products:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -565,28 +637,69 @@ app.get('/api/products/:id', async (req, res) => {
 });
 
 app.post('/api/orders', async (req: any, res) => {
-  const { customer_name, items, total } = req.body;
-  
-  // Optional: Get user_id from token if available
+  const { items, total, customer_name, customerName, phone } = req.body;
+  const name = customer_name || customerName;
+
   let userId = null;
+  let userName = name;
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
     try {
-      const decoded: any = jwt.verify(token, JWT_SECRET);
+      const decoded = jwt.verify(token, JWT_SECRET) as any;
       userId = decoded.id;
+      if (!name) userName = decoded.name;
     } catch (err) {
       // Ignore invalid token for public checkout
     }
   }
 
+  if (!userName) {
+    return res.status(400).json({ error: 'Customer name is required' });
+  }
+
   try {
-    db.prepare(
-      'INSERT INTO orders (user_id, customer_name, items, total) VALUES (?, ?, ?, ?)'
-    ).run(userId, customer_name, JSON.stringify(items), total);
-    res.status(201).json({ message: 'Order placed successfully' });
-  } catch (err) {
-    res.status(500).json({ error: 'Internal server error' });
+    const insert = db.prepare('INSERT INTO orders (user_id, customer_name, items, total, status) VALUES (?, ?, ?, ?, ?)');
+    const updateStock = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
+    const getStock = db.prepare('SELECT id, name, stock FROM products WHERE id = ?');
+    
+    let lowStockItems: any[] = [];
+    let result: any;
+
+    db.transaction(() => {
+      result = insert.run(userId, userName, JSON.stringify(items), total, 'pending');
+      for (const item of items) {
+        updateStock.run(item.quantity, item.id);
+        const product = getStock.get(item.id) as any;
+        if (product && product.stock < 5) {
+          lowStockItems.push(product);
+        }
+      }
+    })();
+
+    const orderId = result.lastInsertRowid;
+
+    // Webhook 1: Order Confirmation (For WhatsApp/Email nodes in n8n)
+    triggerN8n('order-confirmation', {
+      orderId,
+      customerName: userName,
+      phone: phone || '+1234567890',
+      total,
+      items
+    });
+
+    // Webhook 2: Low Stock Alert
+    if (lowStockItems.length > 0) {
+      triggerN8n('low-stock-alert', { lowStockItems });
+    }
+
+    // Invalidate product list query cache since stocks have changed
+    productsCache.clear();
+
+    res.status(201).json({ success: true, orderId, message: 'Order placed! Confirmation sent via WhatsApp.' });
+  } catch (error) {
+    console.error('Failed to process order:', error);
+    res.status(500).json({ error: 'Failed to process order' });
   }
 });
 
@@ -909,6 +1022,7 @@ app.delete('/api/admin/products/:id/image', authenticate, authorize(['admin']), 
     }
 
     db.prepare('UPDATE products SET image_url = NULL WHERE id = ?').run(req.params.id);
+    productsCache.clear();
     return res.json({ message: 'Product image deleted' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -916,54 +1030,62 @@ app.delete('/api/admin/products/:id/image', authenticate, authorize(['admin']), 
 });
 
 app.post('/api/ai/recommend', async (req, res) => {
-  try {
-    const { description } = req.body;
-    
-    // Fetch all products to pass to the AI for context
-    const products: any = db.prepare('SELECT id, name, category, description FROM products').all();
-    
-    // Fallback if API key is not configured or still a placeholder
-    const isPlaceholder = !process.env.GEMINI_API_KEY || 
-                         process.env.GEMINI_API_KEY.includes('REPLACE_WITH_YOUR') || 
-                         process.env.GEMINI_API_KEY === 'MY_GEMINI_API_KEY';
+  const { product_id, productId, description } = req.body;
+  const pid = product_id || productId;
 
-    if (isPlaceholder) {
-      // Mock mode: just return 3 random products
-      const recommendedProducts = db.prepare('SELECT * FROM products ORDER BY RANDOM() LIMIT 3').all();
-      return res.json({ recommendations: recommendedProducts });
-    }
-
-    const prompt = `
-      Based on the following product description: "${description}"
-      
-      Find the 3 most similar or complementary products from this catalog:
-      ${JSON.stringify(products)}
-      
-      Return ONLY a JSON array of the recommended product IDs. Example: [1, 4, 5]
-    `;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
+  // Try Flask recommendation API first (uses local TF-IDF + ResNet Cosine Similarity)
+  if (pid) {
+    try {
+      const flaskUrl = `${process.env.FLASK_URL || 'http://localhost:5000'}/api/ai/recommend?product_id=${pid}`;
+      const flaskRes = await fetch(flaskUrl);
+      if (flaskRes.ok) {
+        const data = await flaskRes.json();
+        if (data.recommendations && data.recommendations.length > 0) {
+          // Fetch details from SQLite for the recommended product IDs
+          const recIds = data.recommendations.map((r: any) => r.id);
+          const placeholders = recIds.map(() => '?').join(',');
+          const products = db.prepare(`SELECT id, name, category, gender_category, price, stock, image_url, description FROM products WHERE id IN (${placeholders})`).all(...recIds);
+          
+          // Sort by similarity order
+          const sorted = products.sort((a: any, b: any) => recIds.indexOf(a.id) - recIds.indexOf(b.id));
+          return res.json({ recommendations: sorted });
+        }
       }
-    });
-    
-    const recommendedIds = JSON.parse(response.text || '[]');
-    
-    // Fetch the full product details for the recommended IDs
-    if (recommendedIds.length > 0) {
-      const placeholders = recommendedIds.map(() => '?').join(',');
-      const recommendedProducts = db.prepare(`SELECT * FROM products WHERE id IN (${placeholders})`).all(...recommendedIds);
-      res.json({ recommendations: recommendedProducts });
-    } else {
-      res.json({ recommendations: [] });
+    } catch (err) {
+      console.warn('Flask recommendation failed, falling back to SQLite:', err);
     }
-    
-  } catch (err) {
-    console.error('AI Recommend Error:', err);
-    res.status(500).json({ error: 'Failed to generate recommendations' });
+  }
+
+  // SQLite DB Fallback (fast, non-blocking, no Gemini dependency)
+  try {
+    let query = 'SELECT id, name, category, gender_category, price, stock, image_url, description FROM products WHERE 1=1';
+    const params: any[] = [];
+
+    // If we have product details, match by category/gender
+    let currentProduct: any = null;
+    if (pid) {
+      currentProduct = db.prepare('SELECT category, gender_category FROM products WHERE id = ?').get(pid);
+      query += ' AND id != ?';
+      params.push(pid);
+    }
+
+    if (currentProduct) {
+      query += ' AND (category = ? OR gender_category = ?)';
+      params.push(currentProduct.category, currentProduct.gender_category);
+    } else if (description) {
+      const keywords = description.split(' ').filter((w: string) => w.length > 3).slice(0, 3);
+      if (keywords.length > 0) {
+        query += ' AND (' + keywords.map(() => 'description LIKE ?').join(' OR ') + ')';
+        keywords.forEach((k: string) => params.push(`%${k}%`));
+      }
+    }
+
+    query += ' ORDER BY stock DESC LIMIT 3';
+    const recommendations = db.prepare(query).all(...params);
+    res.json({ recommendations });
+  } catch (fallbackErr) {
+    console.error('All recommendation options failed:', fallbackErr);
+    res.status(500).json({ error: 'Failed to fetch recommendations' });
   }
 });
 
@@ -1065,50 +1187,7 @@ const triggerN8n = async (webhookName: string, payload: any) => {
   }
 };
 
-// 1 & 2: Order Confirmation & Low Stock Alert
-app.post('/api/orders', authenticate, async (req: any, res) => {
-  const { items, total, customerName, phone } = req.body;
-  const userId = req.user.id;
-  
-  try {
-    const insert = db.prepare('INSERT INTO orders (user_id, customer_name, items, total, status) VALUES (?, ?, ?, ?, ?)');
-    const result = insert.run(userId, customerName || req.user.name, JSON.stringify(items), total, 'pending');
-    const orderId = result.lastInsertRowid;
-
-    const updateStock = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
-    const getStock = db.prepare('SELECT id, name, stock FROM products WHERE id = ?');
-    
-    let lowStockItems: any[] = [];
-
-    db.transaction(() => {
-      for (const item of items) {
-        updateStock.run(item.quantity, item.id);
-        const product = getStock.get(item.id) as any;
-        if (product && product.stock < 5) {
-          lowStockItems.push(product);
-        }
-      }
-    })();
-
-    // Webhook 1: Order Confirmation (For WhatsApp/Email nodes in n8n)
-    triggerN8n('order-confirmation', {
-      orderId,
-      customerName: customerName || req.user.name,
-      phone: phone || '+1234567890', // Default fallback for WhatsApp testing
-      total,
-      items
-    });
-
-    // Webhook 2: Low Stock Alert
-    if (lowStockItems.length > 0) {
-      triggerN8n('low-stock-alert', { lowStockItems });
-    }
-
-    res.status(201).json({ success: true, orderId, message: 'Order placed! Confirmation sent via WhatsApp.' });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to process order' });
-  }
-});
+// 1 & 2: Order Confirmation & Low Stock Alert - Integrated into the main /api/orders route above.
 
 // 3: Daily Sales Report (n8n CRON calls this every midnight to send to Admin WhatsApp)
 app.get('/api/reports/daily-sales', async (req, res) => {

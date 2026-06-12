@@ -98,6 +98,28 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
   const isDragging = useRef(false);
   const previousMousePosition = useRef({ x: 0, y: 0 });
 
+  // Refs for 3D render engine closure variables to prevent recreation of requestAnimationFrame loop
+  const rotationYRef = useRef(0.5);
+  const rotationXRef = useRef(0.1);
+  const zoomRef = useRef(1.8);
+  const isSolidRef = useRef(false);
+  const outfitRef = useRef(outfit);
+  const frontNeckRef = useRef(frontNeck);
+  const sleevesRef = useRef(sleeves);
+  const fitRef = useRef(fit);
+  const selectedAccentsRef = useRef(selectedAccents);
+
+  // Sync state values with refs
+  useEffect(() => { rotationYRef.current = rotationY; }, [rotationY]);
+  useEffect(() => { rotationXRef.current = rotationX; }, [rotationX]);
+  useEffect(() => { zoomRef.current = zoom; }, [zoom]);
+  useEffect(() => { isSolidRef.current = isSolid; }, [isSolid]);
+  useEffect(() => { outfitRef.current = outfit; }, [outfit]);
+  useEffect(() => { frontNeckRef.current = frontNeck; }, [frontNeck]);
+  useEffect(() => { sleevesRef.current = sleeves; }, [sleeves]);
+  useEffect(() => { fitRef.current = fit; }, [fit]);
+  useEffect(() => { selectedAccentsRef.current = selectedAccents; }, [selectedAccents]);
+
   const activeOutfit = OUTFIT_TYPES.find(o => o.id === outfit)!;
   const activeFrontNeck = FRONT_NECKLINES.find(n => n.id === frontNeck)!;
   const activeSleeves = SLEEVE_STYLES.find(s => s.id === sleeves)!;
@@ -268,20 +290,20 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
       // 3D coordinates projection function
       function project(p: Point3D, cx: number, cy: number) {
         // Rotate around Y axis
-        const cosY = Math.cos(rotationY);
-        const sinY = Math.sin(rotationY);
+        const cosY = Math.cos(rotationYRef.current);
+        const sinY = Math.sin(rotationYRef.current);
         let x1 = p.x * cosY - p.z * sinY;
         let z1 = p.x * sinY + p.z * cosY;
 
         // Rotate around X axis
-        const cosX = Math.cos(rotationX);
-        const sinX = Math.sin(rotationX);
+        const cosX = Math.cos(rotationXRef.current);
+        const sinX = Math.sin(rotationXRef.current);
         let y2 = p.y * cosX - z1 * sinX;
         let z2 = p.y * sinX + z1 * cosX;
 
         // Perspective division
         const fov = 400;
-        const scale = (fov / (fov + z2)) * zoom;
+        const scale = (fov / (fov + z2)) * zoomRef.current;
 
         return {
           x: cx + x1 * scale,
@@ -314,14 +336,17 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
       // Bottom layer depends on outfit length
       let skirtRad = 30;
       let bottomY = 70;
-      if (outfit === 'suit') { skirtRad = 50; bottomY = 140; }
-      if (outfit === 'lehenga') { skirtRad = 85; bottomY = 150; }
-      const bottomLayer = generateCircleLayer(bottomY, skirtRad, outfit === 'blouse' ? 20 : skirtRad, 12);
+      const currentOutfit = outfitRef.current;
+      if (currentOutfit === 'suit') { skirtRad = 50; bottomY = 140; }
+      if (currentOutfit === 'lehenga') { skirtRad = 85; bottomY = 150; }
+      const bottomLayer = generateCircleLayer(bottomY, skirtRad, currentOutfit === 'blouse' ? 20 : skirtRad, 12);
 
       // Create sleeve structures
       const leftSleeve: Point3D[] = [];
       const rightSleeve: Point3D[] = [];
-      const sLen = activeSleeves.length;
+      const currentSleeves = sleevesRef.current;
+      const activeSleevesObj = SLEEVE_STYLES.find(s => s.id === currentSleeves)!;
+      const sLen = activeSleevesObj.length;
 
       if (sLen > 0) {
         // Sleeves extend from shoulders outward
@@ -336,7 +361,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
           const currRad = 10 * (1 - ratio * 0.2); // taper sleeves slightly
           
           // Puff sleeve has a bulged middle
-          const bulger = (sleeves === 'puff' && j === 1) ? 8 : 0;
+          const bulger = (currentSleeves === 'puff' && j === 1) ? 8 : 0;
           const sleeveY = leftBase.y + currentLen * 0.4;
 
           leftSleeve.push(
@@ -361,7 +386,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
           ctx.lineTo(p.x, p.y);
         }
         ctx.closePath();
-        if (fill && isSolid) {
+        if (fill && isSolidRef.current) {
           ctx.fillStyle = 'rgba(128, 0, 32, 0.15)'; // maroon solid
           ctx.fill();
         }
@@ -389,7 +414,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
       // Mannequin Head
       ctx.beginPath();
       const headCenter = project({ x: 0, y: -95, z: 0 }, centerX, centerY);
-      ctx.arc(headCenter.x, headCenter.y, 14 * zoom, 0, Math.PI * 2);
+      ctx.arc(headCenter.x, headCenter.y, 14 * zoomRef.current, 0, Math.PI * 2);
       ctx.strokeStyle = 'rgba(201, 168, 76, 0.4)';
       ctx.stroke();
 
@@ -424,14 +449,15 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
       drawRibs(chestLayer, waistLayer, 'rgba(128, 0, 32, 0.3)');
       drawRibs(waistLayer, hipsLayer, 'rgba(128, 0, 32, 0.3)');
       
-      if (outfit !== 'blouse') {
+      if (currentOutfit !== 'blouse') {
         drawRibs(hipsLayer, bottomLayer, 'rgba(128, 0, 32, 0.35)');
       } else {
         drawRibs(waistLayer, bottomLayer, 'rgba(128, 0, 32, 0.35)');
       }
 
       // Draw neck cutout shape overlay
-      const nDepth = activeFrontNeck.depth * 5;
+      const activeFrontNeckObj = FRONT_NECKLINES.find(n => n.id === frontNeckRef.current)!;
+      const nDepth = activeFrontNeckObj.depth * 5;
       const neckCut = [
         shoulderLayer[3], // left shoulder seam
         { x: 0, y: -70 + nDepth, z: 12 }, // front dip depth
@@ -475,7 +501,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
       }
 
       // Latkan/Tassels Accents (Back dori)
-      if (selectedAccents.includes('tassels')) {
+      if (selectedAccentsRef.current.includes('tassels')) {
         const backDoriCenter = project({ x: 0, y: -45, z: -15 }, centerX, centerY);
         const latkanL = project({ x: -10, y: -10, z: -18 }, centerX, centerY);
         const latkanR = project({ x: 10, y: -10, z: -18 }, centerX, centerY);
@@ -503,7 +529,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
     return () => {
       cancelAnimationFrame(animationFrameId);
     };
-  }, [outfit, frontNeck, sleeves, fit, selectedAccents, rotationY, rotationX, zoom, isSolid]);
+  }, []); // Run only once on mount to establish a single render loop
 
   // Dragging handlers for rotation Y / X
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -517,8 +543,9 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
     const deltaX = e.clientX - previousMousePosition.current.x;
     const deltaY = e.clientY - previousMousePosition.current.y;
 
-    setRotationY(prev => prev + deltaX * 0.007);
-    setRotationX(prev => Math.max(-0.4, Math.min(0.6, prev + deltaY * 0.007)));
+    // Direct mutation of refs avoids high-frequency React re-renders during dragging
+    rotationYRef.current += deltaX * 0.007;
+    rotationXRef.current = Math.max(-0.4, Math.min(0.6, rotationXRef.current + deltaY * 0.007));
 
     previousMousePosition.current = { x: e.clientX, y: e.clientY };
   };
@@ -970,7 +997,7 @@ export const StitchStudio: React.FC<StitchStudioProps> = ({ addToCart }) => {
                   <button onClick={() => setZoom(z => Math.min(3, z + 0.15))} className="p-2 bg-black/75 hover:bg-gold hover:text-charcoal border border-white/10 text-stone-300 rounded-lg transition-colors" title="Zoom In"><ZoomIn size={14} /></button>
                   <button onClick={() => setZoom(z => Math.max(1, z - 0.15))} className="p-2 bg-black/75 hover:bg-gold hover:text-charcoal border border-white/10 text-stone-300 rounded-lg transition-colors" title="Zoom Out"><ZoomOut size={14} /></button>
                   <button onClick={() => setIsSolid(s => !s)} className={`p-2 border border-white/10 rounded-lg transition-colors ${isSolid ? 'bg-gold text-charcoal' : 'bg-black/75 hover:bg-gold hover:text-charcoal text-stone-300'}`} title="Toggle Solid/Wireframe"><Eye size={14} /></button>
-                  <button onClick={() => { setRotationY(0.5); setRotationX(0.1); }} className="p-2 bg-black/75 hover:bg-gold hover:text-charcoal border border-white/10 text-stone-300 rounded-lg transition-colors" title="Reset View"><RotateCw size={14} /></button>
+                   <button onClick={() => { rotationYRef.current = 0.5; rotationXRef.current = 0.1; setRotationY(0.5); setRotationX(0.1); }} className="p-2 bg-black/75 hover:bg-gold hover:text-charcoal border border-white/10 text-stone-300 rounded-lg transition-colors" title="Reset View"><RotateCw size={14} /></button>
                 </div>
 
                 <div className="absolute bottom-3 left-3 bg-black/60 px-2.5 py-1 rounded-lg border border-white/10 text-[9px] font-bold text-stone-400 flex items-center gap-1 shadow-sm">

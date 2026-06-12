@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { Plus, Edit2, Trash2, Loader2, X, Upload, Image as ImageIcon, Link as LinkIcon, CheckCircle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -35,6 +35,14 @@ export const ProductManager: React.FC = () => {
   const [filterGender,    setFilterGender]   = useState<string>('');
   const [formData,        setFormData]       = useState({ ...EMPTY_FORM });
 
+  // Pagination & Search state
+  const [searchTerm,      setSearchTerm]     = useState<string>(prev => prev || '');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [currentPage,     setCurrentPage]    = useState<number>(1);
+  const [totalPages,      setTotalPages]     = useState<number>(1);
+  const [totalCount,      setTotalCount]     = useState<number>(0);
+  const [error,           setError]          = useState<string | null>(null);
+
   // Upload state
   const [imageMode,       setImageMode]      = useState<'url' | 'upload'>('url');
   const [uploadFile,      setUploadFile]     = useState<File | null>(null);
@@ -45,16 +53,51 @@ export const ProductManager: React.FC = () => {
 
   const formCatGroup = CATEGORY_MAP.find(g => g.gender === formData.gender_category);
 
-  const fetchProducts = async () => {
-    try {
-      const q = filterGender ? `?gender=${filterGender}` : '';
-      const res = await fetch(`/api/products${q}`);
-      if (res.ok) setProducts(await res.json());
-    } catch (err) { console.error(err); }
-    finally { setLoading(false); }
-  };
+  // Debounce search input
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedSearch(searchTerm);
+      setCurrentPage(1); // Reset page on search change
+    }, 300);
+    return () => clearTimeout(handler);
+  }, [searchTerm]);
 
-  useEffect(() => { fetchProducts(); }, [filterGender]);
+  const fetchProducts = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (filterGender) params.set('gender', filterGender);
+      if (debouncedSearch) params.set('search', debouncedSearch);
+      params.set('page', String(currentPage));
+      params.set('limit', '20');
+
+      const url = `/api/products?${params.toString()}`;
+      console.log(`[ProductManager] Requesting products: ${url}`);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error();
+      
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setProducts(data);
+        setTotalPages(1);
+        setTotalCount(data.length);
+      } else if (data && Array.isArray(data.products)) {
+        setProducts(data.products);
+        setTotalPages(data.totalPages || 1);
+        setTotalCount(data.total || data.products.length);
+      }
+    } catch (err) {
+      console.error(err);
+      setError('Failed to load products. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  }, [filterGender, debouncedSearch, currentPage]);
+
+  useEffect(() => {
+    fetchProducts();
+  }, [fetchProducts]);
 
   const openAdd = () => {
     setEditingProduct(null);
@@ -134,7 +177,14 @@ export const ProductManager: React.FC = () => {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify(formData),
       });
-      if (res.ok) { setShowModal(false); setEditingProduct(null); fetchProducts(); }
+      if (res.ok) { 
+        setShowModal(false); 
+        setEditingProduct(null); 
+        if (!editingProduct) {
+          setCurrentPage(1);
+        }
+        fetchProducts(); 
+      }
       else { const d = await res.json(); alert(d.error || 'Failed to save product'); }
     } catch (err) { console.error(err); }
   };
@@ -144,15 +194,14 @@ export const ProductManager: React.FC = () => {
     await fetch(`/api/admin/products/${productToDelete}`, {
       method: 'DELETE', headers: { Authorization: `Bearer ${token}` }
     });
-    setProductToDelete(null); fetchProducts();
+    setProductToDelete(null); 
+    fetchProducts();
   };
 
   const genderBadgeClass = (g: string) =>
     g === 'Men'  ? 'bg-blue-100 text-blue-700' :
     g === 'Kids' ? 'bg-emerald-100 text-emerald-700' :
                    'bg-maroon/10 text-maroon';
-
-  if (loading) return <div className="p-12 text-center"><Loader2 className="animate-spin mx-auto text-gold" size={48} /></div>;
 
   const previewUrl = formData.image_url
     ? (formData.image_url.startsWith('/uploads/') ? resolveImg(formData.image_url) : formData.image_url)
@@ -164,7 +213,9 @@ export const ProductManager: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
         <div>
           <h2 className="font-serif text-4xl text-charcoal">Product Management</h2>
-          <p className="text-stone-500 text-sm mt-1">Manage Women, Men & Kids inventory — {products.length} products</p>
+          <p className="text-stone-500 text-sm mt-1">
+            Manage Women, Men & Kids inventory — {totalCount || products.length} products
+          </p>
         </div>
         {isAdmin() && (
           <button onClick={openAdd}
@@ -174,58 +225,143 @@ export const ProductManager: React.FC = () => {
         )}
       </div>
 
-      {/* Gender Filter Tabs */}
-      <div className="flex gap-2 mb-8 flex-wrap">
-        {['', ...ALL_GENDERS].map(g => (
-          <button key={g} onClick={() => setFilterGender(g)}
-            className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold uppercase tracking-wider transition-all
-              ${filterGender === g ? 'bg-maroon text-white shadow-md' : 'bg-white border border-stone-200 text-charcoal hover:border-maroon'}`}>
-            {g === 'Women' && '👗'} {g === 'Men' && '👔'} {g === 'Kids' && '🧒'}
-            {g || 'All Categories'}
-          </button>
-        ))}
+      {/* Search and Filters Bar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
+        {/* Gender Filter Tabs */}
+        <div className="flex gap-2 flex-wrap">
+          {['', ...ALL_GENDERS].map(g => (
+            <button key={g} onClick={() => { setFilterGender(g); setCurrentPage(1); }}
+              className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-bold uppercase tracking-wider transition-all
+                ${filterGender === g ? 'bg-maroon text-white shadow-md' : 'bg-white border border-stone-200 text-charcoal hover:border-maroon'}`}>
+              {g === 'Women' && '👗'} {g === 'Men' && '👔'} {g === 'Kids' && '🧒'}
+              {g || 'All Categories'}
+            </button>
+          ))}
+        </div>
+
+        {/* Search Input */}
+        <div className="relative w-full md:w-80">
+          <input
+            type="text"
+            placeholder="Search products by name..."
+            value={searchTerm}
+            onChange={e => setSearchTerm(e.target.value)}
+            className="w-full px-4 py-2 rounded-full border border-stone-200 focus:outline-none focus:ring-2 focus:ring-maroon/30 text-sm pl-10"
+          />
+          <span className="absolute left-3.5 top-2.5 text-stone-400">
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+            </svg>
+          </span>
+          {searchTerm && (
+            <button
+              onClick={() => setSearchTerm('')}
+              className="absolute right-3 top-2.5 text-stone-400 hover:text-stone-600"
+            >
+              <X size={16} />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
-        {products.map(product => (
-          <div key={product.id} className="bg-white rounded-2xl overflow-hidden shadow-sm border border-stone-100 flex flex-col hover:shadow-lg transition-shadow">
-            <div className="aspect-[3/4] relative overflow-hidden bg-stone-100">
-              <img
-                src={resolveImg(product.image_url)}
-                alt={product.name}
-                className="w-full h-full object-cover object-top"
-                referrerPolicy="no-referrer"
-                onError={e => { (e.target as HTMLImageElement).src = `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='400' viewBox='0 0 300 400'><rect width='300' height='400' fill='%23f5f0eb'/><text x='150' y='195' font-family='Georgia,serif' font-size='13' fill='%23c9a84c' text-anchor='middle'>Sanskriti Boutique</text></svg>`; }}
-              />
-              {/* Local badge */}
-              {product.image_url?.startsWith('/uploads/') && (
-                <span className="absolute top-2 right-10 bg-green-600 text-white text-[8px] font-black px-1.5 py-0.5 rounded-full">LOCAL</span>
-              )}
-              <span className={`absolute top-2 left-2 text-[9px] font-black px-2 py-0.5 rounded-full ${genderBadgeClass(product.gender_category || 'Women')}`}>
-                {product.gender_category || 'Women'}
-              </span>
-              {isAdmin() && (
-                <div className="absolute top-2 right-2 flex flex-col gap-1.5">
-                  <button onClick={() => openEdit(product)} className="p-1.5 bg-white/90 backdrop-blur rounded-full text-charcoal hover:text-gold shadow-sm"><Edit2 size={13} /></button>
-                  <button onClick={() => setProductToDelete(product.id)} className="p-1.5 bg-white/90 backdrop-blur rounded-full text-charcoal hover:text-red-500 shadow-sm"><Trash2 size={13} /></button>
+      {/* Grid or States */}
+      {loading ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
+          {[...Array(10)].map((_, i) => (
+            <div key={i} className="bg-white rounded-2xl overflow-hidden border border-stone-100 p-4 space-y-3 animate-pulse">
+              <div className="aspect-[3/4] bg-stone-100 rounded-xl" />
+              <div className="h-4 bg-stone-150 rounded w-2/3" />
+              <div className="h-3 bg-stone-150 rounded w-1/2" />
+            </div>
+          ))}
+        </div>
+      ) : error ? (
+        <div className="text-center py-12">
+          <p className="text-red-500 text-sm font-semibold">{error}</p>
+          <button onClick={fetchProducts} className="mt-4 px-4 py-2 bg-maroon text-white rounded-xl text-xs font-bold hover:bg-maroon-dark">Retry</button>
+        </div>
+      ) : products.length === 0 ? (
+        <div className="text-center py-16 bg-white rounded-3xl border border-stone-150 p-8">
+          <p className="text-stone-400 text-sm font-medium">No products found matching the criteria.</p>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-5">
+            {products.map(product => (
+              <div key={product.id} className="bg-white rounded-2xl overflow-hidden shadow-sm border border-stone-100 flex flex-col hover:shadow-lg transition-shadow">
+                <div className="aspect-[3/4] relative overflow-hidden bg-stone-100">
+                  <img
+                    src={resolveImg(product.image_url)}
+                    alt={product.name}
+                    className="w-full h-full object-cover object-top"
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    onError={e => { (e.target as HTMLImageElement).src = `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='400' viewBox='0 0 300 400'><rect width='300' height='400' fill='%23f5f0eb'/><text x='150' y='195' font-family='Georgia,serif' font-size='13' fill='%23c9a84c' text-anchor='middle'>Sanskriti Boutique</text></svg>`; }}
+                  />
+                  {/* Local badge */}
+                  {product.image_url?.startsWith('/uploads/') && (
+                    <span className="absolute top-2 right-10 bg-green-600 text-white text-[8px] font-black px-1.5 py-0.5 rounded-full">LOCAL</span>
+                  )}
+                  <span className={`absolute top-2 left-2 text-[9px] font-black px-2 py-0.5 rounded-full ${genderBadgeClass(product.gender_category || 'Women')}`}>
+                    {product.gender_category || 'Women'}
+                  </span>
+                  {isAdmin() && (
+                    <div className="absolute top-2 right-2 flex flex-col gap-1.5">
+                      <button onClick={() => openEdit(product)} className="p-1.5 bg-white/90 backdrop-blur rounded-full text-charcoal hover:text-gold shadow-sm"><Edit2 size={13} /></button>
+                      <button onClick={() => setProductToDelete(product.id)} className="p-1.5 bg-white/90 backdrop-blur rounded-full text-charcoal hover:text-red-500 shadow-sm"><Trash2 size={13} /></button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            <div className="p-4 flex-1 flex flex-col">
-              <p className="text-[10px] font-bold uppercase tracking-widest text-gold mb-0.5">{product.category}</p>
-              <h3 className="text-sm font-semibold text-charcoal mb-1 line-clamp-2 flex-1">{product.name}</h3>
-              {product.size && <p className="text-[10px] text-stone-400 mb-2">Size: {product.size}</p>}
-              <div className="flex justify-between items-center mt-auto">
-                <span className="font-bold text-charcoal">₹{product.price.toLocaleString('en-IN')}</span>
-                <span className={`text-xs font-bold px-2 py-0.5 rounded-md ${product.stock > 5 ? 'bg-green-50 text-green-600' : product.stock > 0 ? 'bg-orange-50 text-orange-500' : 'bg-red-50 text-red-600'}`}>
-                  {product.stock > 0 ? `Stock: ${product.stock}` : 'Out of Stock'}
-                </span>
+                <div className="p-4 flex-1 flex flex-col">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-gold mb-0.5">{product.category}</p>
+                  <h3 className="text-sm font-semibold text-charcoal mb-1 line-clamp-2 flex-1">{product.name}</h3>
+                  {product.size && <p className="text-[10px] text-stone-400 mb-2">Size: {product.size}</p>}
+                  <div className="flex justify-between items-center mt-auto">
+                    <span className="font-bold text-charcoal">₹{product.price.toLocaleString('en-IN')}</span>
+                    <span className={`text-xs font-bold px-2 py-0.5 rounded-md ${product.stock > 5 ? 'bg-green-50 text-green-600' : product.stock > 0 ? 'bg-orange-50 text-orange-500' : 'bg-red-50 text-red-600'}`}>
+                      {product.stock > 0 ? `Stock: ${product.stock}` : 'Out of Stock'}
+                    </span>
+                  </div>
+                </div>
               </div>
-            </div>
+            ))}
           </div>
-        ))}
-      </div>
+
+          {/* Pagination Controls */}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-center gap-2 mt-12 pb-6">
+              <button
+                disabled={currentPage === 1}
+                onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
+                className="px-4 py-2 border border-stone-200 rounded-xl text-xs font-bold uppercase tracking-wider bg-white text-charcoal hover:border-maroon disabled:opacity-50 disabled:pointer-events-none transition-colors">
+                Previous
+              </button>
+              {Array.from({ length: totalPages }, (_, idx) => idx + 1)
+                .filter(num => num === 1 || num === totalPages || Math.abs(num - currentPage) <= 2)
+                .map((pageNum, idx, arr) => {
+                  const prevNum = arr[idx - 1];
+                  return (
+                    <React.Fragment key={pageNum}>
+                      {prevNum && pageNum - prevNum > 1 && <span className="text-stone-400 px-1">...</span>}
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage(pageNum)}
+                        className={`w-9 h-9 rounded-xl text-xs font-bold transition-all ${currentPage === pageNum ? 'bg-maroon text-white font-bold' : 'bg-white border border-stone-200 text-charcoal hover:border-maroon'}`}>
+                        {pageNum}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              <button
+                disabled={currentPage === totalPages}
+                onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
+                className="px-4 py-2 border border-stone-200 rounded-xl text-xs font-bold uppercase tracking-wider bg-white text-charcoal hover:border-maroon disabled:opacity-50 disabled:pointer-events-none transition-colors">
+                Next
+              </button>
+            </div>
+          )}
+        </>
+      )}
 
       {/* ── ADD / EDIT MODAL ── */}
       <AnimatePresence>

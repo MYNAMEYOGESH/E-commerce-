@@ -9,6 +9,7 @@ coverage/
 *.zip
 *.pkl
 *.sqlite
+*.sqlite-*
 __pycache__/
 uploads/
 *.csv
