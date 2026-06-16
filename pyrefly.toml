@@ -1,0 +1,5 @@
+python-interpreter-path = "C:\\Users\\Win\\AppData\\Local\\Programs\\Python\\Python313\\python.exe"
+ignore-missing-imports = ["tensorflow.*", "keras.*"]
+
+[errors]
+missing-import = false

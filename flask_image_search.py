@@ -68,11 +68,6 @@ IMAGE_SOURCES = [
         'url_prefix': '/uploads/products',
         'label':      'uploads',
     },
-    {
-        'dir':        os.path.join(BASE_DIR, 'IMG'),
-        'url_prefix': '/IMG',
-        'label':      'IMG',
-    },
 ]
 
 VALID_EXTS = ('.jpg', '.jpeg', '.png', '.webp')
@@ -177,6 +172,23 @@ def extract_features_from_bytes(img_bytes: bytes) -> Optional[np.ndarray]:
 
 def collect_image_paths() -> list:
     """Walk all IMAGE_SOURCES. Returns list of (abs_path, rel_url) tuples, deduplicated."""
+    import sqlite3
+    
+    db_path = os.path.join(BASE_DIR, 'database.sqlite')
+    valid_urls = set()
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT DISTINCT image_url FROM products WHERE image_url LIKE '/uploads/%'")
+        for row in cursor.fetchall():
+            url = row[0]
+            if url:
+                valid_urls.add(url.replace('\\', '/').strip().lower())
+        conn.close()
+        print(f"  [DB] Loaded {len(valid_urls)} active product image URLs from database", flush=True)
+    except Exception as e:
+        print(f"  [DB] Warning: could not load image URLs from database: {e}", flush=True)
+
     seen: set = set()
     results: list = []
     for src in IMAGE_SOURCES:
@@ -194,9 +206,15 @@ def collect_image_paths() -> list:
                 if key in seen:
                     continue
                 seen.add(key)
-                results.append((abs_path, '/' + rel))
+                
+                rel_url = '/' + rel
+                # Filter: Only index the image if it exists in the active database catalog
+                if valid_urls and rel_url.lower() not in valid_urls:
+                    continue
+                    
+                results.append((abs_path, rel_url))
                 count += 1
-        print(f"  [{src['label']}] Found {count} images in {src['dir']}", flush=True)
+        print(f"  [{src['label']}] Found {count} matching active images in {src['dir']}", flush=True)
     return results
 
 

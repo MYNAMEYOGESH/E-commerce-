@@ -919,16 +919,12 @@ app.post("/api/ai/image-search", async (req, res) => {
     const buffer = Buffer.from(base64Data, "base64");
     const formData = new FormData();
     formData.append("image", new Blob([buffer], { type: mimeType }), "upload.jpg");
-    const FLASK_API_KEY = process.env.FLASK_API_KEY || "super-secret-key";
-    const mlRes = await fetch("http://127.0.0.1:5001/api/ml/image-search", {
+    const mlRes = await fetch("http://127.0.0.1:5002/api/search", {
       method: "POST",
-      body: formData,
-      headers: {
-        "Authorization": `Bearer ${FLASK_API_KEY}`
-      }
+      body: formData
     });
     if (!mlRes.ok) {
-      let errorMsg = `Flask API error: ${mlRes.status}`;
+      let errorMsg = `AI Search Service error: ${mlRes.status}`;
       try {
         const errorData = await mlRes.json();
         if (errorData.error) errorMsg = errorData.error;
@@ -937,28 +933,32 @@ app.post("/api/ai/image-search", async (req, res) => {
       return res.status(mlRes.status).json({ error: errorMsg });
     }
     const mlData = await mlRes.json();
-    if (mlData.matches && mlData.matches.length > 0) {
-      const imageUrls = mlData.matches.map((m) => m.image_url);
-      const normalizedPaths = imageUrls.map((url) => {
-        return url.replace(/\\/g, "/").replace(/^\//, "");
-      });
-      const likeConditions = normalizedPaths.map(() => `REPLACE(image_url, '\\', '/') LIKE '%' || ?`).join(" OR ");
-      const recommendedProducts = db.prepare(`SELECT * FROM products WHERE ${likeConditions}`).all(...normalizedPaths);
-      const sortedRecommendations = recommendedProducts.sort((a, b) => {
-        const aPath = a.image_url.replace(/\\/g, "/").replace(/^\//, "");
-        const bPath = b.image_url.replace(/\\/g, "/").replace(/^\//, "");
-        const aIdx = normalizedPaths.findIndex((p) => aPath.endsWith(p) || p.endsWith(aPath));
-        const bIdx = normalizedPaths.findIndex((p) => bPath.endsWith(p) || p.endsWith(bPath));
-        return aIdx - bIdx;
-      });
-      let genderCategory = "Women";
-      if (sortedRecommendations.length > 0) {
-        genderCategory = sortedRecommendations[0].gender_category || "Women";
-      }
-      res.json({ genderCategory, recommendations: sortedRecommendations });
-    } else {
-      res.json({ genderCategory: "Women", recommendations: [] });
+    if (!mlData) {
+      return res.status(500).json({ error: "Invalid response from AI search service." });
     }
+    if (mlData.status === "success") {
+      const recommendations = [];
+      const matches = mlData.matches || (mlData.match ? [mlData.match] : []);
+      for (const match of matches) {
+        const matchedPath = match.path;
+        const normalizedPath = matchedPath.replace(/\\/g, "/");
+        const product = db.prepare(
+          "SELECT * FROM products WHERE REPLACE(image_url, '\\', '/') = ? OR REPLACE(image_url, '\\', '/') = ?"
+        ).get(normalizedPath, normalizedPath.startsWith("/") ? normalizedPath : "/" + normalizedPath);
+        if (product) {
+          product.similarity = match.similarity;
+          recommendations.push(product);
+        }
+      }
+      if (recommendations.length > 0) {
+        const genderCategory = recommendations[0].gender_category || "Women";
+        return res.json({
+          genderCategory,
+          recommendations
+        });
+      }
+    }
+    return res.status(404).json({ error: "Product Not Available" });
   } catch (err) {
     console.error("AI Image Search Error:", err);
     res.status(500).json({ error: err.message || "Failed to search by image" });
